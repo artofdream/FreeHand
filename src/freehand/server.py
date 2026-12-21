@@ -967,13 +967,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not re.fullmatch(r"[0-9]{1,12}:[0-9]{1,20}", before):
                     raise ApiError(400, "Invalid history cursor.")
                 page = c.history_index.page(c.dir, before, sent_only=mode == "sent")
-            else:
-                page = c.opening_history(recent=mode == "recent")
-            if page is None:
-                raise ApiError(409, "Conversation changed. Reopen it to see earlier messages.", "history_changed")
-            if before:
+                if page is None:
+                    raise ApiError(409, "Conversation changed. Reopen it to see earlier messages.", "history_changed")
                 self.json(page)
                 return
+            page = c.opening_history(recent=mode == "recent")
             self.json({"state": c.state(), **page,
                        "asset_ticket": hub.issue_ticket(f"/api/sessions/{parts[2]}/"),
                        "asset_ticket_expires_in": TICKET_TTL_S})
@@ -1078,8 +1076,6 @@ class Handler(BaseHTTPRequestHandler):
             if after is not None and missed is None:
                 # Subscribe first: even if more than a buffer of events arrives while we read, none can escape.
                 snapshot = c.opening_history(recent=True)
-                if snapshot is None:
-                    raise ApiError(409, "Conversation changed. Reopen it to see new messages.", "history_changed")
                 hello_seq = snapshot["seq"]
                 pending[0].update(snapshot=snapshot, seq=hello_seq)
                 del snapshot  # don't keep a history page alive for the lifetime of the connection

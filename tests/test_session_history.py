@@ -113,3 +113,28 @@ def test_oversized_turn_stays_whole_and_incomplete_result_is_retried(tmp_path):
     page = index.page(tmp_path)
     assert page['history'][-1]['done']
     assert index.page(tmp_path, page['older'])['history'] + page['history'] == control.history(tmp_path)
+
+
+def test_opening_history_succeeds_during_continuous_journal_writes(client, tmp_path, monkeypatch):
+    d = session.create(tmp_path, interactive=True)
+    (d / 'log').mkdir(exist_ok=True)
+    append(d, dict(kind='user', ts=1, text='Work on this'))
+    c = client.hub.controller(d.name)
+    c.observe('model_call', {'turn': 1})
+    c.observe('stream', {'event': 'response.output_text.delta', 'data': {'delta': 'Working...'}})
+    real_page = c.history_index.page
+    writes = 0
+
+    def append_during_read(*args, **kwargs):
+        nonlocal writes
+        writes += 1
+        result = real_page(*args, **kwargs)
+        append(d, dict(kind='tool_call', tool='bash', args=json.dumps({'command': f'echo {writes}'})))
+        return result
+
+    monkeypatch.setattr(c.history_index, 'page', append_during_read)
+    status, data = client.request(f'/api/sessions/{d.name}?history=recent')
+    assert status == 200
+    assert writes == 3
+    assert data['said'] == 'Working...'
+    assert data['history'][0]['text'] == 'Work on this'

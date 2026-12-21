@@ -112,7 +112,7 @@ class HistoryIndex:
         self.stamp: os.stat_result | None = None
         self.turns: list[TurnStart] = []
         self.tail: deque[tuple[int, dict[str, Any]]] = deque(maxlen=self.LINES)
-        self.lines = self.images = 0
+        self.lines = self.images = self.read_size = 0
 
     def _extend(self, stream, stamp: os.stat_result) -> None:
         prev = self.stamp
@@ -156,9 +156,12 @@ class HistoryIndex:
         try:
             stream = (d / "log" / "journal.jsonl").open("rb")
         except FileNotFoundError:
+            with self.lock:
+                self.read_size = 0
             return None if before else {"history": [], "older": None}
         with stream, self.lock:
             stamp = os.fstat(stream.fileno())
+            self.read_size = stamp.st_size
             self._extend(stream, stamp)
             end = len(self.turns)
             stop = TurnStart(stamp.st_size, self.lines, self.images)
@@ -408,21 +411,26 @@ class Controller:
                     continue  # a partial record is not visible to history either
         return False
 
-    def opening_history(self, recent: bool) -> dict[str, Any] | None:
+    def opening_history(self, recent: bool) -> dict[str, Any]:
         # A reply can move from the live buffer to the journal while a page is being read. Retry that handoff,
         # not every text delta, and never hold the stream lock during disk I/O.
+        page: dict[str, Any] = {"history": []}
+        said, seq = "", 0
         for _ in range(3):
             size = self._journal_size()
-            page = self.history_index.page(self.dir) if recent else {"history": history(self.dir)}
-            if page is None:
-                return None
+            if recent:
+                page = self.history_index.page(self.dir) or {"history": [], "older": None}
+                read_size = self.history_index.read_size
+            else:
+                page = {"history": history(self.dir)}
+                read_size = self._journal_size()
             with self.lock:
                 said, start, seq = self._said, self._reply_start, self.seq
-            if said and self._reply_written(start, size):
+            if said and self._reply_written(start, read_size):
                 said = ""
             if size == self._journal_size():
-                return {**page, "said": said, "seq": seq}
-        return None
+                break
+        return {**page, "said": said, "seq": seq}
 
     def replay_after(self, last_seq: int) -> list[dict[str, Any]] | None:
         """Events emitted after *last_seq* when still in the ring buffer, or None if the gap is too old."""
