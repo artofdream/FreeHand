@@ -269,7 +269,39 @@ def say(controller, text):
     controller.observe("stream", {"event": "response.output_text.delta", "data": {"delta": text}})
 
 
+def test_model_chip_distinguishes_pending_effort_from_the_current_turn(page, queued_session):
+    effort = "document.querySelector('#model .effort').textContent"
+    current = page.eval(effort)
+    page.set_viewport(375, 812)
+    page.eval("setEffort('xhigh')")
+    assert page.eval(effort) == f"{current} → Extra high (next turn)"
+    assert page.eval("effortNow()") == "xhigh"
+    assert page.eval("$('model').scrollWidth <= $('model').clientWidth")
+    assert page.eval("document.querySelector('#model .name').clientWidth > 0")
+
+    with queued_session.lock:
+        queued_session._finish_work()
+    page.wait_for("!view.state.busy")
+    assert page.eval(effort) == "Extra high"
+
+
+def test_pending_effort_shows_the_level_the_new_model_will_use(page, queued_session, monkeypatch):
+    monkeypatch.setattr("freehand.modelmetadata.bundled_efforts", lambda: {"api.openai.com": {"limited": "low high"}})
+    effort = "document.querySelector('#model .effort').textContent"
+    page.eval("setEffort('xhigh')")
+    page.eval("chooseModel('limited')")
+    assert page.eval(effort) == "High (next turn)"
+    assert page.eval("effortNow()") == "high"
+
+    with queued_session.lock:
+        queued_session._finish_work()
+    page.wait_for("!view.state.busy")
+    assert page.eval(effort) == "High"
+
+
 def test_reopening_a_conversation_shows_the_reply_from_its_start(page, queued_session):
+    page.call("Emulation.setEmulatedMedia",
+              {"features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]})
     controller = queued_session
     sid = json.dumps(controller.dir.name)
     controller.observe("model_call", {"turn": 1})
@@ -281,15 +313,20 @@ def test_reopening_a_conversation_shows_the_reply_from_its_start(page, queued_se
               "if (path.includes('?history=recent')) await new Promise(resolve => window.releaseRead = resolve); "
               f"return data; }}; void openSession({sid})")
     page.wait_for("typeof releaseRead === 'function'")
-    say(controller, "three, ")
+    buffered = "three, " * 300
+    say(controller, buffered)
     page.eval("api = readApi; releaseRead()")
     page.wait_for(f"view.session === {sid} && view.stream?.readyState === 1")
+    prefix = "One, two, " + buffered
+    page.wait_for(f"view.text?.raw === {json.dumps(prefix)}")
+    assert page.eval("view.text.shown === view.text.raw.length")
     say(controller, "four")
     shown = "[...document.querySelectorAll('#log .say')].map(n => n.textContent.trim()).slice(-1)[0]"
-    page.wait_for(f"{shown} === 'One, two, three, four'")
+    reply = prefix + "four"
+    page.wait_for(f"{shown} === {json.dumps(reply)}")
     # once it is in the conversation, reopening shows it once
-    controller.agent.items.append({"role": "assistant", "content": "One, two, three, four"})
-    controller.agent.journal("assistant", text="One, two, three, four")
+    controller.agent.items.append({"role": "assistant", "content": reply})
+    controller.agent.journal("assistant", text=reply)
     page.eval(f"clearSession(); openSession({sid}).then(() => true)")
     assert page.eval("[...document.querySelectorAll('#log .say')]"
                      ".filter(n => n.textContent.includes('One, two')).length") == 1

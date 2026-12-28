@@ -228,6 +228,8 @@ class Responses:
     """OpenAI Responses API (also the ChatGPT sign-in route). The transcript is the `input` item list."""
 
     name = RESPONSES
+    PERSISTENT_MODELS = {"gpt-6.3-astra"}
+    TIMING = ("reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output")
     api_base = "https://api.openai.com/v1"
     api_key_env = "OPENAI_API_KEY"
     image_part = "an input_image part"
@@ -347,9 +349,11 @@ class Responses:
 
     def body(self, agent: Any, plan: bool) -> dict[str, Any]:
         cfg = agent.cfg
-        items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
-                 for it in self.sendable(imagefiles.outgoing(agent, self.name))]
         effort = cfg.get("reasoning_effort") or "medium"
+        persistent = effort == "persistent"
+        items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
+                 for it in self.sendable(imagefiles.outgoing(agent, self.name))
+                 if persistent or it.get("type") not in self.TIMING]
         body: dict[str, Any] = {
             "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
             "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
@@ -357,9 +361,21 @@ class Responses:
             "store": False, "include": ["reasoning.encrypted_content"],
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }
+        # Astra renders top-level instructions after the last cacheable message. Keep the prefix off the transcript.
+        if (cfg.get("cache_instructions") is True and body["model"] == "gpt-6.3-astra" and agent.prompt
+                and not persistent and not getattr(agent, "_compacting", False)):
+            items.insert(0, self.note(agent.prompt))
+            body["instructions"] = ""
+        if persistent:
+            # A separate summary request must not start its own clock. The task replays its original cutoff.
+            if getattr(agent, "_compacting", False):
+                body.pop("reasoning")
+            else:
+                body["reasoning"] = {"experimental": {"persistent": {"deadline": "24h"}}}
+                body["tools"] = [*agent.tools, {"type": "clock"}]
         if cfg.get("service_tier") is not None:
             body["service_tier"] = cfg["service_tier"]
-        if cfg.get("reasoning_summary"):
+        if cfg.get("reasoning_summary") and "reasoning" in body:
             body["reasoning"]["summary"] = cfg["reasoning_summary"]
         if cfg.get("prompt_cache_key", True):
             body["prompt_cache_key"] = agent.meta["session_id"]
@@ -1520,6 +1536,7 @@ class Anthropic:
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
         try:
             import anthropic
+            import httpx2
         except ImportError:
             raise HTTPStatusError(400, json.dumps({"error": {"message": "the Anthropic provider needs the anthropic "
                                                              "package: pip install anthropic"}})) from None
@@ -1563,8 +1580,11 @@ class Anthropic:
             agent._check_cancel()
             cause = f" ({exc.__cause__})" if exc.__cause__ else ""     # "Connection refused" is said only there
             raise ConnectionError(f"Anthropic API connection failed: {exc}{cause}") from None
-        except Exception:
+        except Exception as exc:
             agent._check_cancel()                 # a stream closed by cancel() surfaces as some transport error
+            # Once the SDK has returned the stream, its reads can fail without an APIConnectionError wrapper.
+            if isinstance(exc, (httpx2.ReadError, httpx2.ReadTimeout, httpx2.RemoteProtocolError)):
+                raise StreamInterrupted(f"{type(exc).__name__}: {exc}") from None
             raise
         finally:
             try:
