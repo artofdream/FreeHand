@@ -83,6 +83,37 @@ def test_what_the_person_sent_is_a_bubble_on_the_right_as_wide_as_its_words(page
     })()""")
 
 
+def test_sent_time_uses_the_messages_own_timestamp_on_hover_and_focus(page):
+    events = turn([], changed=False)
+    events.append({"type": "user", "n": 1, "text": "older format without a timestamp"})
+    page.eval(f"drawHistory({json.dumps(events)})")
+    page.wait_for("log.querySelectorAll('.you').length === 2")
+    assert page.eval("log.querySelectorAll('.you .acts time').length") == 1
+    ui.click(page, "#log .you .text")
+    assert page.eval("""(() => {
+      const actions = log.querySelector('.you .acts'), time = actions.querySelector('time');
+      const sent = new Date(1732500000000);
+      return getComputedStyle(actions).opacity === '1' && time.dateTime === sent.toISOString()
+        && time.title === sent.toLocaleString(freehandI18n.dateLocale())
+        && time.textContent === clockTime(sent.getTime())
+        && time.getBoundingClientRect().right <= actions.querySelector('button').getBoundingClientRect().left;
+    })()""")
+    page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 1, "y": 1})
+    if page.eval("matchMedia('(hover: hover) and (pointer: fine)').matches"):
+        page.wait_for("getComputedStyle(log.querySelector('.you .acts')).opacity === '0'")
+    page.eval("log.querySelector('.you .acts button').focus()")
+    page.wait_for("getComputedStyle(log.querySelector('.you .acts')).opacity === '1'")
+    english = page.eval("log.querySelector('.you time').textContent")
+    page.eval("freehandLanguage('zh')")
+    assert page.eval("log.querySelector('.you time').textContent === clockTime(1732500000000)")
+    assert page.eval("log.querySelector('.you time').textContent") != english
+
+
+def test_live_message_shows_the_send_time_before_a_reply_arrives(page):
+    page.eval("log.replaceChildren(); showEvent({type:'user', text:'check this', n:0})")
+    assert page.eval("log.querySelector('.you time')?.dateTime === new Date(view.clock).toISOString()")
+
+
 def conversation(page, answers=1):
     at = 1732500000
     events = [{"type": "user", "n": 0, "at": at, "text": "What changed in the importer?"},
@@ -368,7 +399,7 @@ def test_settings_reads_as_a_preferences_window_of_grouped_rows(page):
     # a run of rows is one card: rounded at its two ends, square where two rows meet
     radii = page.eval("[...document.querySelectorAll('#dialog .pane > .card')].map(c => { "
                       "const s = getComputedStyle(c); return [s.borderTopLeftRadius, s.borderBottomLeftRadius]; })")
-    assert radii == [["16px", "0px"], ["0px", "0px"], ["0px", "16px"], ["16px", "16px"]]
+    assert radii == [["16px", "0px"], ["0px", "0px"], ["0px", "0px"], ["0px", "16px"], ["16px", "16px"]]
     # on or off is a switch, as the system draws one
     assert page.eval("document.querySelector('#dialog .pane .switch').getAttribute('role')") == "switch"
     # the keys have their own page; a shortcut reads as the system writes it
@@ -701,7 +732,7 @@ def test_a_projects_buttons_sit_at_the_right_of_its_line_not_beside_its_name(pag
     assert head[1] - tools[1] < 8
 
 
-def test_a_session_with_a_draft_shows_a_pen_and_comes_first_among_the_ones_without_a_dot(page):
+def test_a_draft_changes_the_pen_without_moving_the_session(page):
     now = 1764400000
     page.eval(f"""(() => {{
       const row = (id, busy = false) => ({{id, title: id, busy, updated: {now}, asked: {now}}});
@@ -716,38 +747,47 @@ def test_a_session_with_a_draft_shows_a_pen_and_comes_first_among_the_ones_witho
     order = "[...document.querySelectorAll('#project-list .row .name')].map(n => n.textContent)"
     marks = ("Object.fromEntries([...document.querySelectorAll('#project-list .row')].map(r => "
              "[r.querySelector('.name').textContent, r.querySelector('.dot, .draft')?.getAttribute('class') || '']))")
-    # status wins over recency: working, unread completion, draft, then quiet sessions
-    assert page.eval(order) == ["x", "b", "c", "a", "d"]
+    assert page.eval(order) == ["x", "a", "b", "c", "d"]
     assert page.eval(marks) == {"x": "dot working", "c": "i draft", "a": "", "b": "dot unread", "d": ""}
     # the pen sits in the dot's place, left of the title
-    assert page.eval("(() => { const row = [...document.querySelectorAll('#project-list .row')][2]; "
+    assert page.eval("(() => { const row = [...document.querySelectorAll('#project-list .row')][3]; "
                      "return row.querySelector('.draft').getBoundingClientRect().right "
                      "<= row.querySelector('.name').getBoundingClientRect().left; })()")
-    # typing in an open session moves it up as the first character comes, and back as the last one goes
+    # Typing and clearing a draft only toggle the pen.
     page.eval("view.session = 'd'; input.value = 'Next'; keepDraft()")
-    assert page.eval(order) == ["x", "b", "c", "d", "a"]
+    assert page.eval(order) == ["x", "a", "b", "c", "d"]
+    assert page.eval(marks)["d"] == "i draft"
     page.eval("input.value = '   '; keepDraft()")             # only spaces: nothing to come back to
-    assert page.eval(order) == ["x", "b", "c", "a", "d"]
+    assert page.eval(order) == ["x", "a", "b", "c", "d"]
     assert page.eval(marks)["d"] == ""
 
 
-def test_working_sessions_stay_together_when_another_finishes_or_is_reviewed(page):
+def test_finished_and_reviewed_sessions_keep_their_places_in_both_lists(page):
     page.eval("""(() => {
       const row = (id, busy = false) => ({id, title: id, busy, updated: 100, asked: 100});
       seen.done = 0;
-      view.overview.projects = [{path: '/work/app', name: 'app', count: 4,
-        sessions: [row('quiet'), row('first', true), row('done'), row('second', true)]}];
+      const rows = [row('quiet'), row('first', true), row('done'), row('second', true)];
+      view.overview.pinned = rows.slice(0, 2);
+      for (const r of view.overview.pinned) r.pinned = true;
+      view.overview.projects = [{path: '/work/app', name: 'app', count: 4, sessions: rows}];
       view.folded = new Set();
       drawSessions();
     })()""")
-    order = "[...document.querySelectorAll('#project-list .row .name')].map(n => n.textContent)"
-    assert page.eval(order) == ["first", "second", "done", "quiet"]
+
+    def check(working, unread):
+        for group, names in [("project", ["quiet", "first", "done", "second"]), ("pinned", ["quiet", "first"])]:
+            order = f"[...document.querySelectorAll('#{group}-list .row .name')].map(n => n.textContent)"
+            assert page.eval(order) == names
+        assert page.eval("document.querySelectorAll('#project-list .dot.working').length") == working
+        assert page.eval("document.querySelectorAll('#project-list .dot.unread').length") == unread
+
+    check(2, 1)
     page.eval("view.overview.projects[0].sessions[1].busy = false; seen.first = 0; drawSessions()")
-    assert page.eval(order) == ["second", "first", "done", "quiet"]
+    check(1, 2)
     page.eval("markSeen('first', 100); drawSessions()")
-    assert page.eval(order) == ["second", "done", "quiet", "first"]
+    check(1, 1)
     page.eval("markSeen('done', 100); drawSessions()")
-    assert page.eval(order) == ["second", "quiet", "first", "done"]
+    check(1, 0)
 
 
 def test_models_rows_wear_brand_marks_and_keep_lesser_actions_out_of_sight(page):
@@ -793,7 +833,8 @@ def test_a_newcomer_adds_a_service_by_picking_it_and_pasting_its_key(page, monke
     assert auth.Store().api_keys()["OPENAI_API_KEY"] == "sk-fixture-only"
     page.wait_for("document.querySelector('#dialog .models-hero .status').textContent.endsWith('Ready')")
     rows = page.eval("[...document.querySelectorAll('#dialog .conn-sub .what b')].map(b => b.textContent)")
-    assert rows == ["API key", "Model", "Connection check", "Models in the picker", "Thinking"]
+    assert rows == ["API key", "Model", "Connection check", "Models in the picker", "Thinking", "Connection icon"]
+    assert page.eval("document.querySelector('#dialog .connection-icons [aria-pressed=true]').textContent") == "Auto"
     assert page.eval("[...document.querySelectorAll('#dialog .conn-links button')].map(b => b.textContent)") \
         == ["Advanced settings"]
 
